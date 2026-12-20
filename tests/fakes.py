@@ -100,7 +100,12 @@ class MockMsfRpcClient:
 
 
 def install():
-    """Replace MetasploitMCP's external dependencies in ``sys.modules`` with fakes."""
+    """Replace MetasploitMCP's external dependencies in ``sys.modules`` with fakes.
+
+    Only what the unit tests need faked: FastMCP (so tools stay plain functions) and
+    pymetasploit3 (so no Metasploit is needed). fastapi/starlette/uvicorn and the MCP
+    transports are imported for real, exactly as in production.
+    """
     import sys
 
     sys.modules['mcp.server.fastmcp'] = Mock(FastMCP=PassthroughFastMCP)
@@ -109,12 +114,3 @@ def install():
         MsfConsole=MockMsfConsole,
         MsfRpcError=MockMsfRpcError,
     )
-    for module in (
-        'uvicorn',
-        'fastapi',
-        'mcp.server.sse',
-        'mcp.server.session',
-        'starlette.applications',
-        'starlette.routing',
-    ):
-        sys.modules[module] = Mock()
