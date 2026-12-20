@@ -144,6 +144,7 @@ def pytest_runtest_setup(item):
 # Test environment setup
 @pytest.fixture(autouse=True)
 def reset_msf_client():
-    """Automatically reset the global MSF client and the module-list cache between tests."""
-    with patch('MetasploitMCP._msf_client_instance', None), patch('MetasploitMCP._module_cache', {}):
+    """Automatically reset the global MSF client, the module-list cache and background jobs."""
+    with patch('MetasploitMCP._msf_client_instance', None), patch('MetasploitMCP._module_cache', {}), \
+         patch('MetasploitMCP._bg_jobs', {}):
         yield

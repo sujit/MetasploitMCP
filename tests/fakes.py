@@ -83,6 +83,46 @@ class MockJobManager(_ManagerWithListProperty):
     """Stand-in for ``pymetasploit3.msfrpc.JobManager``."""
 
 
+class ScriptedConsole:
+    """Console fake that answers each written command with scripted data, the way msfrpcd's
+    console does: ``read()`` drains pending data, and the prompt tracks the 'use'd module.
+
+    ``responses`` maps a full command (or its first word, e.g. 'set') to the data it prints.
+    """
+
+    def __init__(self, cid='console-1', responses=None):
+        self.cid = cid
+        self.responses = responses or {}
+        self.prompt = 'msf > '
+        self.pending = ''
+        self.written = []
+
+    def write(self, command):
+        command = command.strip()
+        self.written.append(command)
+        verb, _, rest = command.partition(' ')
+        if verb == 'use':
+            # msfconsole shows the module as 'msf <type>(<path>) > ', e.g. 'msf auxiliary(scanner/http/http_version) > '
+            mtype, _, path = rest.partition('/')
+            self.prompt = f"msf {mtype}({path}) > " if path else f"msf {rest} > "
+            # 'use' normally prints nothing (only the prompt changes) unless scripted otherwise
+            self.pending = self.responses.get(command, self.responses.get('use')) or ''
+            return True
+        scripted = self.responses.get(command, self.responses.get(verb))
+        if scripted is not None:
+            self.pending = scripted
+        elif verb == 'set':
+            key, _, value = rest.partition(' ')
+            self.pending = f"{key} => {value}\n"  # like msfconsole
+        else:
+            self.pending = ''
+        return True
+
+    def read(self):
+        data, self.pending = self.pending, ''
+        return {'data': data, 'prompt': self.prompt, 'busy': False}
+
+
 class MockMsfRpcClient:
     """Stand-in for ``pymetasploit3.msfrpc.MsfRpcClient``."""
 

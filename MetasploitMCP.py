@@ -796,6 +796,177 @@ async def _execute_module_console(
             logger.exception(f"Unexpected error during console execution of {full_module_path}")
             return {"status": "error", "message": f"Unexpected server error running {full_module_path} via console: {e}"}
 
+# --- Console-backed background module jobs ---
+# Modules launched from a console with 'run -j' / 'exploit -j' keep writing to that console,
+# which stays readable over RPC. start_module_job keeps such a console alive and
+# read_job_output drains it, so background runs are observable. (Jobs started through RPC
+# module.execute - run_as_job=True on the run_* tools - have no readable output.)
+
+BG_JOB_MAX = int(os.getenv('MSF_MAX_BACKGROUND_JOBS', '50')) # Oldest are evicted (console destroyed) beyond this
+_bg_jobs: Dict[str, Dict[str, Any]] = {} # job_id -> {console, console_id, module, output, started}
+_BG_JOB_ID_RE = re.compile(r'running as background job\s+(\d+)', re.IGNORECASE)
+
+async def _dispose_bg_job(job_id: str) -> bool:
+    """Destroy the console of a console-backed job and forget it. Returns True if there was one."""
+    entry = _bg_jobs.pop(str(job_id), None)
+    if entry is None:
+        return False
+    try:
+        await asyncio.to_thread(lambda: get_msf_client().consoles.destroy(entry["console_id"]))
+    except Exception as e:
+        logger.warning(f"Could not destroy console {entry['console_id']} of job {job_id}: {e}")
+    return True
+
+async def _evict_oldest_bg_job() -> None:
+    if not _bg_jobs:
+        return
+    oldest = min(_bg_jobs, key=lambda k: _bg_jobs[k]["started"])
+    logger.warning(f"Background job limit ({BG_JOB_MAX}) reached; discarding output of oldest job {oldest}.")
+    await _dispose_bg_job(oldest)
+
+@mcp.tool()
+async def start_module_job(module_type: str, module_name: str,
+                           options: Optional[Dict[str, Any]] = None,
+                           payload_spec: Optional[Union[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """
+    Start a Metasploit module in the BACKGROUND and keep its console, so output can be read later.
+
+    Unlike run_as_job=True on the run_* tools (RPC 'module.execute', which has no readable
+    output), this launches the module from a dedicated console with 'run -j' / 'exploit -j'.
+    Use it for long-running modules (large port scans, brute force, sniffers) and poll with
+    read_job_output(job_id). Stop with stop_job(job_id), which also releases the console.
+
+    Args:
+        module_type: 'auxiliary', 'exploit' or 'post'.
+        module_name: Module path as returned by the list_* tools (e.g. 'scanner/portscan/tcp').
+        options: Module options, e.g. {'RHOSTS': '192.168.1.0/24', 'PORTS': '1-1000'}.
+        payload_spec: For exploits only: payload name or {'name': ..., 'options': {...}}.
+
+    Returns:
+        job_id to use with read_job_output / stop_job, plus the initial console output.
+    """
+    if module_type not in ('auxiliary', 'exploit', 'post'):
+        return {"status": "error", "message": f"Unsupported module_type '{module_type}'. Use 'auxiliary', 'exploit' or 'post'."}
+    client = get_msf_client()
+    full_module_path = _resolve_module_path(module_type, module_name)
+    logger.info(f"Starting {full_module_path} as a console-backed background job...")
+    try:
+        jobs_before = await asyncio.wait_for(asyncio.to_thread(lambda: client.jobs.list), timeout=RPC_CALL_TIMEOUT)
+    except Exception as e:
+        jobs_before = {}
+
+    try:
+        console = await _create_msf_console(client)
+    except (RuntimeError, MsfRpcError, ValueError) as e:
+        return {"status": "error", "message": f"Failed to create a Metasploit console: {e}", "module": full_module_path}
+
+    console_id = str(console.cid)
+    try:
+        setup_error = await _run_setup_commands(console, _build_setup_commands(full_module_path, options or {}, payload_spec), full_module_path)
+        if setup_error:
+            await _destroy_msf_console(console_id)
+            return setup_error
+
+        launch = 'exploit -j' if module_type == 'exploit' else 'run -j'
+        logger.info(f"Launching background job with '{launch}' on console {console_id}")
+        initial_output = await run_command_safely(console, launch, execution_timeout=DEFAULT_CONSOLE_READ_TIMEOUT)
+
+        job_id_match = _BG_JOB_ID_RE.search(initial_output)
+        job_id = job_id_match.group(1) if job_id_match else None
+        if job_id is None:
+            # Fallback: the job Metasploit lists now that was not listed before we launched
+            try:
+                jobs_after = await asyncio.wait_for(asyncio.to_thread(lambda: client.jobs.list), timeout=RPC_CALL_TIMEOUT)
+            except Exception:
+                jobs_after = {}
+            new_jobs = [k for k in jobs_after if k not in jobs_before]
+            if len(new_jobs) == 1:
+                job_id = str(new_jobs[0])
+            else:
+                # Nothing is running (e.g. the module finished or failed instantly): nothing to poll.
+                await _destroy_msf_console(console_id)
+                return {
+                    "status": "completed" if not new_jobs else "unknown",
+                    "message": f"No background job is running for {full_module_path}; the module finished or failed immediately. See module_output.",
+                    "module_output": initial_output,
+                    "module": full_module_path,
+                }
+
+        while len(_bg_jobs) >= max(1, BG_JOB_MAX):
+            await _evict_oldest_bg_job()
+        _bg_jobs[job_id] = {"console": console, "console_id": console_id, "module": full_module_path,
+                            "output": initial_output, "started": time.time()}
+        logger.info(f"{full_module_path} running as background job {job_id} (console {console_id}).")
+        return {
+            "status": "success",
+            "job_id": int(job_id) if str(job_id).isdigit() else job_id,
+            "console_id": console_id,
+            "module": full_module_path,
+            "initial_output": initial_output,
+            "message": f"Started as background job {job_id}. Poll it with read_job_output(job_id={job_id}); stop it with stop_job(job_id={job_id})."
+        }
+    except (RuntimeError, MsfRpcError, ValueError) as e:
+        await _destroy_msf_console(console_id)
+        return {"status": "error", "message": f"Error starting {full_module_path} as a background job: {e}", "module": full_module_path}
+    except Exception as e:
+        logger.exception(f"Unexpected error starting {full_module_path} as a background job")
+        await _destroy_msf_console(console_id)
+        return {"status": "error", "message": f"Unexpected server error starting {full_module_path}: {e}", "module": full_module_path}
+
+@mcp.tool()
+async def read_job_output(job_id: int, wait_seconds: float = 0.0) -> Dict[str, Any]:
+    """
+    Read the output of a background module started with start_module_job.
+
+    Returns everything the module has printed so far (accumulated), the portion that was new
+    since the previous call, and whether the job is still running.
+
+    Args:
+        job_id: Job id returned by start_module_job.
+        wait_seconds: If no new output is available right now, wait up to this many seconds for
+                      some to arrive (0 = return immediately). Cap it well below the client timeout.
+
+    Returns:
+        Dict with job_id, module, running, new_output, output, console_id.
+    """
+    client = get_msf_client()
+    key = str(job_id)
+    entry = _bg_jobs.get(key)
+    if entry is None:
+        known = sorted(_bg_jobs, key=lambda k: int(k) if k.isdigit() else 0)
+        return {
+            "status": "error",
+            "job_id": job_id,
+            "message": f"No console-backed job {job_id}. Known jobs: {known}. Only start_module_job output can be read (run_as_job jobs have none)."
+        }
+
+    new_output = ""
+    try:
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        while True:
+            chunk = await asyncio.to_thread(lambda: entry["console"].read())
+            data = chunk.get('data', '') if isinstance(chunk, dict) else ''
+            if data:
+                entry["output"] += data
+                new_output += data
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.2)
+        jobs = await asyncio.wait_for(asyncio.to_thread(lambda: client.jobs.list), timeout=RPC_CALL_TIMEOUT)
+    except (MsfRpcError, RuntimeError, asyncio.TimeoutError) as e:
+        return {"status": "error", "job_id": job_id, "message": f"Error reading output of job {job_id}: {e}"}
+
+    return {
+        "status": "success",
+        "job_id": job_id,
+        "module": entry["module"],
+        "console_id": entry["console_id"],
+        "running": key in jobs,
+        "new_output": new_output,
+        "output": entry["output"],
+    }
+
 # --- MCP Tool Definitions ---
 
 @mcp.tool()
@@ -1683,6 +1854,17 @@ async def stop_job(job_id: int) -> Dict[str, Any]:
         # Check if job exists and get name
         jobs_before = await asyncio.to_thread(lambda: client.jobs.list)
         if job_id_str not in jobs_before:
+            # A console-backed job (start_module_job) that already finished on its own: release its console.
+            if job_id_str in _bg_jobs:
+                job_name = _bg_jobs[job_id_str].get("module", "Unknown Job")
+                await _dispose_bg_job(job_id_str)
+                logger.info(f"Job {job_id} ('{job_name}') had already finished; released its console.")
+                return {
+                    "status": "success",
+                    "message": f"Job {job_id} ('{job_name}') had already finished; its console was released.",
+                    "job_id": job_id,
+                    "job_name": job_name
+                }
             logger.error(f"Job {job_id} not found, cannot stop.")
             return {"status": "error", "message": f"Job {job_id} not found."}
         job_info = jobs_before.get(job_id_str)
@@ -1703,6 +1885,7 @@ async def stop_job(job_id: int) -> Dict[str, Any]:
 
         if job_stopped:
             logger.info(f"Successfully stopped job {job_id} ('{job_name}') - verified by disappearance")
+            await _dispose_bg_job(job_id_str) # no-op unless it was a console-backed job
             return {
                 "status": "success",
                 "message": f"Successfully stopped job {job_id} ('{job_name}')",

@@ -12,6 +12,7 @@ Community-maintained fork of [gh05tcrew/metasploitmcp](https://github.com/gh05tc
 - **Install into a virtualenv** (see below) instead of system pip, which avoids `externally-managed-environment` errors on recent distros.
 - **Streamable HTTP endpoint (`/mcp`)** (upstream issue #9). Modern clients, including pi, which rejects SSE-only servers, can now connect over HTTP. Stateless, with DNS-rebinding protection on loopback binds.
 - **New `list_auxiliary_modules` / `list_post_modules` tools** so auxiliary and post modules can be discovered instead of guessed, and a TTL cache for module lists (`MSF_MODULE_CACHE_TTL`, 0 disables).
+- **Observable background jobs**: `start_module_job` + `read_job_output`. Modules started with `run_as_job=True` had no readable output; console-backed jobs do, and `stop_job` releases their consoles.
 - **Green, order-independent test suite.** Upstream shipped 22 failing tests, a `pytest.ini` that pytest silently ignored, and test fakes that did not match pymetasploit3's API.
 
 https://github.com/user-attachments/assets/39b19fb5-8397-4ccd-b896-d1797ec185e1
@@ -50,6 +51,19 @@ This MCP server provides a bridge between large language models like Claude and 
 - **start_listener**: Create a new multi/handler to receive connections
 - **stop_job**: Terminate any running job or handler
 
+### Module Discovery and Background Jobs (this fork)
+
+- **list_auxiliary_modules** / **list_post_modules**: Find module paths before running them
+- **start_module_job**: Run any auxiliary/exploit/post module in the background and keep its console, so its output stays readable
+- **read_job_output**: Fetch a background module's output so far, and whether it is still running
+
+Unlike `run_as_job=True` on the `run_*` tools (RPC `module.execute`, which has no readable output),
+`start_module_job` launches the module from a console with `run -j` / `exploit -j`:
+
+1. `start_module_job("auxiliary", "scanner/portscan/tcp", {"RHOSTS": "192.168.1.0/24", "PORTS": "1-1000"})` → `job_id`
+2. `read_job_output(job_id, wait_seconds=10)` → new and accumulated output
+3. `stop_job(job_id)` → stops it and releases its console
+
 ## Prerequisites
 
 - Metasploit Framework installed and msfrpcd running
@@ -75,6 +89,7 @@ This MCP server provides a bridge between large language models like Claude and 
    MSF_SSL=false
    PAYLOAD_SAVE_DIR=/path/to/save/payloads  # Optional: Where to save generated payloads
    MSF_MODULE_CACHE_TTL=300  # Optional: seconds to cache module lists (0 disables). Speeds up list_* tools
+   MSF_MAX_BACKGROUND_JOBS=50  # Optional: max background jobs kept readable via start_module_job (oldest evicted)
    ```
 
 ## Usage
