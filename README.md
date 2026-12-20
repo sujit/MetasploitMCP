@@ -3,6 +3,14 @@
 A Model Context Protocol (MCP) server for Metasploit Framework integration.
 
 
+## Fork notes (sujit/MetasploitMCP)
+
+Community-maintained fork of [gh05tcrew/metasploitmcp](https://github.com/gh05tcrew/metasploitmcp) (upstream inactive since Feb 2026). Changes in this fork:
+
+- **Fast, reliable module execution.** Upstream's console prompt detection never matched Metasploit 6.x prompts, so *every* console command fell back to a 10s inactivity timeout (~50s per module; modules with 4+ options exceeded typical 60s MCP client timeouts). Completion is now detected via the console `busy` flag and the modern prompt format: ~1.5s per module.
+- **Pinned `mcp<2`.** `mcp` 2.x renamed `FastMCP` to `MCPServer`, which broke startup on fresh installs.
+- **Install into a virtualenv** (see below) instead of system pip, which avoids `externally-managed-environment` errors on recent distros.
+
 https://github.com/user-attachments/assets/39b19fb5-8397-4ccd-b896-d1797ec185e1
 
 
@@ -48,10 +56,14 @@ This MCP server provides a bridge between large language models like Claude and 
 ## Installation
 
 1. Clone this repository
-2. Install dependencies:
+2. Install dependencies into a virtual environment (Python 3.10+):
+   ```bash
+   # with uv (recommended)
+   uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
+   # or with plain pip
+   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
    ```
-   pip install -r requirements.txt
-   ```
+   Then run the server with `.venv/bin/python MetasploitMCP.py ...`
 3. Configure environment variables (optional):
    ```
    MSF_PASSWORD=yourpassword
