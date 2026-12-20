@@ -56,7 +56,13 @@ EXPLOIT_SESSION_POLL_INTERVAL = 2  # How often to check for session
 RPC_CALL_TIMEOUT = 30  # Default timeout for RPC calls like listing modules
 
 # Regular Expressions for Prompt Detection
-MSF_PROMPT_RE = re.compile(rb'\x01\x02msf\d+\x01\x02 \x01\x02> \x01\x02') # Matches the msf6 > prompt with control chars
+# Matches the MSF console prompt as reported by console.read().
+#  - modern format: 'msf > ', 'msf6 > ', 'msf auxiliary(scanner/http/http_version) > ', optionally '(*)' suffixed
+#  - legacy format: the same prompt wrapped in \x01\x02 readline control markers
+MSF_PROMPT_RE = re.compile(
+    rb'(?:\x01\x02msf\d+\x01\x02 \x01\x02> \x01\x02)'
+    rb'|(?:^|[\s\n])msf\d*(?:\s+[a-z]+)?(?:\s*\([^)\n]*\))*\s*>\s*$'
+)
 SHELL_PROMPT_RE = re.compile(r'([#$>]|%)\s*$') # Matches common shell prompts (#, $, >, %) at end of line
 
 # --- Metasploit Client Setup ---
@@ -234,6 +240,14 @@ async def run_command_safely(console: MsfConsole, cmd: str, execution_timeout: O
 
     try:
         logger.debug(f"Running console command: {cmd}")
+        # Snapshot the prompt *before* writing, so a read that still shows the previous prompt
+        # (console has not picked up the command yet) is never mistaken for completion.
+        try:
+            pre_read = await asyncio.to_thread(lambda: console.read())
+            initial_prompt = str(pre_read.get('prompt', '') or '')
+        except Exception:
+            initial_prompt = ''
+
         await asyncio.to_thread(lambda: console.write(cmd + '\n'))
 
         output_buffer = b"" # Read as bytes to handle potential encoding issues and prompt matching
@@ -243,6 +257,7 @@ async def run_command_safely(console: MsfConsole, cmd: str, execution_timeout: O
         read_timeout = execution_timeout or (LONG_CONSOLE_READ_TIMEOUT if cmd.strip().startswith(("run", "exploit", "check")) else DEFAULT_CONSOLE_READ_TIMEOUT)
         check_interval = 0.1 # Seconds between reads
         last_data_time = start_time
+        seen_busy = False # Whether the console reported itself busy for this command
 
         while True:
             await asyncio.sleep(check_interval)
@@ -258,6 +273,7 @@ async def run_command_safely(console: MsfConsole, cmd: str, execution_timeout: O
                 chunk_result = await asyncio.to_thread(lambda: console.read())
                 # console.read() returns {'data': '...', 'prompt': '...', 'busy': bool}
                 chunk_data = chunk_result.get('data', '').encode('utf-8', errors='replace') # Ensure bytes
+                busy = bool(chunk_result.get('busy', False))
 
                 # Handle the prompt - ensure it's bytes for pattern matching
                 prompt_str = chunk_result.get('prompt', '')
@@ -267,23 +283,29 @@ async def run_command_safely(console: MsfConsole, cmd: str, execution_timeout: O
                 await asyncio.sleep(0.5) # Wait a bit before retrying or timing out
                 continue
 
+            if busy:
+                seen_busy = True
+
             if chunk_data:
                 # logger.debug(f"Read chunk (bytes): {chunk_data[:100]}...") # Log sparingly
                 output_buffer += chunk_data
                 last_data_time = current_time # Reset inactivity timer
 
-                # Primary Completion Check: Did we receive the prompt?
-                if prompt_bytes and MSF_PROMPT_RE.search(prompt_bytes):
-                     logger.debug(f"Detected MSF prompt in console.read() result for '{cmd}'. Command likely complete.")
+            # Completion check: the console is idle (busy=False) and presenting an MSF prompt.
+            # It must belong to *this* command: the console was seen busy or produced data since the
+            # write, or the prompt changed (e.g. 'msf > ' -> 'msf auxiliary(x/y) > ' after 'use').
+            if not busy and prompt_bytes and MSF_PROMPT_RE.search(prompt_bytes):
+                if seen_busy or chunk_data or prompt_bytes != initial_prompt.encode('utf-8', errors='replace'):
+                     logger.debug(f"Detected MSF prompt in console.read() result for '{cmd}'. Command complete.")
                      break
-                # Secondary Check: Does the buffered output end with the prompt?
-                # Needed if prompt wasn't in the last read chunk but arrived earlier.
-                if MSF_PROMPT_RE.search(output_buffer):
-                     logger.debug(f"Detected MSF prompt at end of buffer for '{cmd}'. Command likely complete.")
-                     break
+            # Secondary check: prompt text present at the end of the buffered output
+            # (needed if the prompt was not in the last read chunk but arrived earlier).
+            if not busy and MSF_PROMPT_RE.search(output_buffer):
+                 logger.debug(f"Detected MSF prompt at end of buffer for '{cmd}'. Command complete.")
+                 break
 
             # Fallback Completion Check: Inactivity timeout
-            elif (current_time - last_data_time) > SESSION_READ_INACTIVITY_TIMEOUT: # Use a shorter inactivity timeout here
+            if not chunk_data and (current_time - last_data_time) > SESSION_READ_INACTIVITY_TIMEOUT: # Use a shorter inactivity timeout here
                 logger.debug(f"Console inactivity timeout ({SESSION_READ_INACTIVITY_TIMEOUT}s) reached for command '{cmd}'. Assuming complete.")
                 break
 
