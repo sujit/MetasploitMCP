@@ -10,6 +10,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -54,6 +55,27 @@ SESSION_READ_INACTIVITY_TIMEOUT = 10 # Timeout if no data from session
 EXPLOIT_SESSION_POLL_TIMEOUT = 60 # Max time to wait for session after exploit job
 EXPLOIT_SESSION_POLL_INTERVAL = 2  # How often to check for session
 RPC_CALL_TIMEOUT = 30  # Default timeout for RPC calls like listing modules
+
+# Module-list cache: Metasploit's module list only changes on 'reload' / framework updates, yet
+# every list_* tool re-fetches all ~2000+ names over RPC. Cache per (client, type) for this many
+# seconds. 0 disables caching. Override with MSF_MODULE_CACHE_TTL.
+MODULE_CACHE_TTL = int(os.getenv('MSF_MODULE_CACHE_TTL', '300'))
+CONSOLE_READY_TIMEOUT = 2.0  # Max seconds to wait for a new MSF console's first prompt
+_module_cache: Dict[Tuple[int, str], Tuple[float, List[str]]] = {}
+
+def _get_cached_module_list(client: Any, module_type: str) -> List[str]:
+    """Return the module names for ``module_type`` from ``client.modules``, served from a TTL
+    cache while fresh. Keyed on the client object so a reconnect starts with a clean cache."""
+    key = (id(client), module_type)
+    now = time.monotonic()
+    cached = _module_cache.get(key)
+    if cached and MODULE_CACHE_TTL > 0 and (now - cached[0]) < MODULE_CACHE_TTL:
+        logger.debug(f"Module list for '{module_type}' served from cache ({len(cached[1])} entries).")
+        return list(cached[1])
+    modules = list(getattr(client.modules, module_type))
+    _module_cache[key] = (now, modules)
+    logger.debug(f"Module list for '{module_type}' fetched from MSF ({len(modules)} entries), cached for {MODULE_CACHE_TTL}s.")
+    return list(modules)
 
 # Regular Expressions for Prompt Detection
 # Matches the MSF console prompt as reported by console.read().
@@ -194,10 +216,16 @@ async def get_msf_console() -> MsfConsole:
                 raise ValueError("Console object created, but .cid attribute is empty or None.")
             logger.info(f"MSF console created (ID: {console_id_str})")
 
-            # Read initial prompt/banner to clear buffer and ensure readiness
-            await asyncio.sleep(0.2) # Short delay for prompt to appear
-            initial_read = await asyncio.to_thread(lambda: console_object.read())
-            logger.debug(f"Initial console read (clearing buffer): {initial_read}")
+            # Wait for the console's first prompt (clears the banner and ensures readiness)
+            # instead of a fixed sleep; a fresh console is usually ready within a few ms.
+            deadline = asyncio.get_event_loop().time() + CONSOLE_READY_TIMEOUT
+            while True:
+                initial_read = await asyncio.to_thread(lambda: console_object.read())
+                prompt = initial_read.get('prompt', '') if isinstance(initial_read, dict) else ''
+                logger.debug(f"Initial console read (clearing buffer): {initial_read}")
+                if prompt or asyncio.get_event_loop().time() >= deadline:
+                    break
+                await asyncio.sleep(0.05)
             yield console_object # Yield the ready console object
         else:
             # This case should ideally not happen if .console() works as expected
@@ -781,7 +809,7 @@ async def list_exploits(search_term: str = "") -> List[str]:
         # Add timeout to prevent hanging on slow/unresponsive MSF server
         logger.debug(f"Calling client.modules.exploits with {RPC_CALL_TIMEOUT}s timeout...")
         exploits = await asyncio.wait_for(
-            asyncio.to_thread(lambda: client.modules.exploits),
+            asyncio.to_thread(lambda: _get_cached_module_list(client, 'exploits')),
             timeout=RPC_CALL_TIMEOUT
         )
         logger.debug(f"Retrieved {len(exploits)} total exploits from MSF.")
@@ -825,7 +853,7 @@ async def list_payloads(platform: str = "", arch: str = "") -> List[str]:
         # Add timeout to prevent hanging on slow/unresponsive MSF server
         logger.debug(f"Calling client.modules.payloads with {RPC_CALL_TIMEOUT}s timeout...")
         payloads = await asyncio.wait_for(
-            asyncio.to_thread(lambda: client.modules.payloads),
+            asyncio.to_thread(lambda: _get_cached_module_list(client, 'payloads')),
             timeout=RPC_CALL_TIMEOUT
         )
         logger.debug(f"Retrieved {len(payloads)} total payloads from MSF.")
@@ -873,7 +901,7 @@ async def _list_modules_by_type(module_type: str, search_term: str) -> List[str]
     try:
         logger.debug(f"Calling client.modules.{module_type} with {RPC_CALL_TIMEOUT}s timeout...")
         modules = await asyncio.wait_for(
-            asyncio.to_thread(lambda: getattr(client.modules, module_type)),
+            asyncio.to_thread(lambda: _get_cached_module_list(client, module_type)),
             timeout=RPC_CALL_TIMEOUT
         )
         logger.debug(f"Retrieved {len(modules)} total {module_type} modules from MSF.")

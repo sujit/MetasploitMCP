@@ -18,7 +18,7 @@ from tests.fakes import MockMsfConsole, MockMsfRpcError
 
 # Import the functions under test
 from MetasploitMCP import (
-    _get_module_object, _set_module_options, initialize_msf_client, 
+    _get_module_object, _set_module_options, _get_cached_module_list, initialize_msf_client, 
     get_msf_client, get_msf_console, run_command_safely,
     find_available_port
 )
@@ -301,6 +301,115 @@ class TestFindAvailablePort:
         
         port = find_available_port(8080, max_attempts=3)
         assert port == 8081
+
+
+class _CountingModules:
+    """Stand-in for client.modules that counts how often a list property is read."""
+
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    @property
+    def exploits(self):
+        self.calls += 1
+        return list(self.value)
+
+
+class TestModuleListCache:
+    """Tests for the TTL cache behind the list_* tools."""
+
+    @staticmethod
+    def _client(value):
+        client = Mock()
+        client.modules = _CountingModules(value)
+        return client
+
+    def test_second_read_within_ttl_is_served_from_cache(self):
+        client = self._client(['a', 'b'])
+
+        first = _get_cached_module_list(client, 'exploits')
+        second = _get_cached_module_list(client, 'exploits')
+
+        assert first == second == ['a', 'b']
+        assert client.modules.calls == 1, "RPC property must be read only once within the TTL"
+
+    def test_expired_entry_is_refetched(self):
+        import MetasploitMCP
+
+        client = self._client(['a'])
+        _get_cached_module_list(client, 'exploits')
+        # Age the entry beyond the TTL
+        stamp, value = MetasploitMCP._module_cache[(id(client), 'exploits')]
+        MetasploitMCP._module_cache[(id(client), 'exploits')] = (stamp - MetasploitMCP.MODULE_CACHE_TTL - 1, value)
+        client.modules.value = ['a', 'c']
+
+        assert _get_cached_module_list(client, 'exploits') == ['a', 'c']
+        assert client.modules.calls == 2
+
+    def test_ttl_zero_disables_caching(self):
+        with patch('MetasploitMCP.MODULE_CACHE_TTL', 0):
+            client = self._client(['a'])
+
+            _get_cached_module_list(client, 'exploits')
+            _get_cached_module_list(client, 'exploits')
+
+        assert client.modules.calls == 2
+
+    def test_cache_is_keyed_per_client(self):
+        client_a = self._client(['from-a'])
+        client_b = self._client(['from-b'])
+
+        assert _get_cached_module_list(client_a, 'exploits') == ['from-a']
+        assert _get_cached_module_list(client_b, 'exploits') == ['from-b']
+        assert client_a.modules.calls == 1 and client_b.modules.calls == 1
+
+    def test_result_is_a_copy_so_callers_cannot_mutate_the_cache(self):
+        client = self._client(['a'])
+
+        _get_cached_module_list(client, 'exploits').append('mutated')
+
+        assert _get_cached_module_list(client, 'exploits') == ['a']
+
+
+class TestConsoleReadiness:
+    """get_msf_console waits for the first prompt instead of a fixed sleep."""
+
+    @pytest.mark.asyncio
+    async def test_waits_until_prompt_appears(self):
+        console = MockMsfConsole('console-1')
+        reads = [
+            {'data': '', 'prompt': '', 'busy': True},   # not ready yet
+            {'data': 'banner', 'prompt': 'msf > ', 'busy': False},
+        ]
+        console.read = Mock(side_effect=reads)
+        client = Mock()
+        client.consoles.console.return_value = console
+
+        # Cleanup goes through the global client instance (see get_msf_console)
+        with patch('MetasploitMCP.get_msf_client', return_value=client), \
+             patch('MetasploitMCP._msf_client_instance', client):
+            async with get_msf_console() as c:
+                assert c is console
+
+        assert console.read.call_count == 2
+        client.consoles.destroy.assert_called_once_with('console-1')
+
+    @pytest.mark.asyncio
+    async def test_gives_up_after_timeout_when_no_prompt_ever_appears(self):
+        console = MockMsfConsole('console-2')
+        console.read = Mock(return_value={'data': '', 'prompt': '', 'busy': True})
+        client = Mock()
+        client.consoles.console.return_value = console
+
+        with patch('MetasploitMCP.get_msf_client', return_value=client), \
+             patch('MetasploitMCP._msf_client_instance', client), \
+             patch('MetasploitMCP.CONSOLE_READY_TIMEOUT', 0.15):
+            async with get_msf_console() as c:
+                assert c is console
+
+        assert console.read.call_count >= 2  # polled, then hit the deadline
+        client.consoles.destroy.assert_called_once_with('console-2')
 
 
 if __name__ == "__main__":

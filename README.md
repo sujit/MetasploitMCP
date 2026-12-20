@@ -71,6 +71,7 @@ This MCP server provides a bridge between large language models like Claude and 
    MSF_PORT=55553
    MSF_SSL=false
    PAYLOAD_SAVE_DIR=/path/to/save/payloads  # Optional: Where to save generated payloads
+   MSF_MODULE_CACHE_TTL=300  # Optional: seconds to cache module lists (0 disables). Speeds up list_* tools
    ```
 
 ## Usage
