@@ -167,6 +167,10 @@ async def check_msf_connection() -> Dict[str, Any]:
             "message": f"Unexpected error: {e}"
         }
 
+def _is_usable_console(obj: Any) -> bool:
+    """Duck-type check for a Metasploit console object (cid/read/write)."""
+    return all(hasattr(obj, attr) for attr in ('cid', 'read', 'write'))
+
 @contextlib.asynccontextmanager
 async def get_msf_console() -> MsfConsole:
     """
@@ -181,7 +185,9 @@ async def get_msf_console() -> MsfConsole:
         console_object = await asyncio.to_thread(lambda: client.consoles.console())
 
         # Get ID using .cid attribute
-        if isinstance(console_object, MsfConsole) and hasattr(console_object, 'cid'):
+        # Duck-typed check (same contract run_command_safely relies on): any object exposing
+        # cid/read/write is a usable console, regardless of the concrete class.
+        if _is_usable_console(console_object):
             console_id_val = getattr(console_object, 'cid')
             console_id_str = str(console_id_val) if console_id_val is not None else None
             if not console_id_str:
@@ -195,7 +201,7 @@ async def get_msf_console() -> MsfConsole:
             yield console_object # Yield the ready console object
         else:
             # This case should ideally not happen if .console() works as expected
-            logger.error(f"client.consoles.console() did not return expected MsfConsole object with .cid. Got type: {type(console_object)}")
+            logger.error(f"client.consoles.console() did not return a usable console object with .cid. Got type: {type(console_object)}")
             raise MsfRpcError(f"Unexpected result from console creation: {console_object}")
 
     except MsfRpcError as e:
