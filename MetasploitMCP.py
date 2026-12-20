@@ -194,67 +194,69 @@ def _is_usable_console(obj: Any) -> bool:
     """Duck-type check for a Metasploit console object (cid/read/write)."""
     return all(hasattr(obj, attr) for attr in ('cid', 'read', 'write'))
 
+async def _create_msf_console(client: Any) -> MsfConsole:
+    """Create a new MSF console and wait until it presents its first prompt.
+
+    The caller owns the console: destroy it with ``client.consoles.destroy(<cid>)`` when done
+    (``get_msf_console`` does that automatically; console-backed background jobs keep theirs).
+    """
+    logger.debug("Creating MSF console...")
+    console_object = await asyncio.to_thread(lambda: client.consoles.console())
+
+    # Duck-typed check (same contract run_command_safely relies on): any object exposing
+    # cid/read/write is a usable console, regardless of the concrete class.
+    if not _is_usable_console(console_object):
+        logger.error(f"client.consoles.console() did not return a usable console object with .cid. Got type: {type(console_object)}")
+        raise MsfRpcError(f"Unexpected result from console creation: {console_object}")
+    console_id_val = getattr(console_object, 'cid')
+    console_id_str = str(console_id_val) if console_id_val is not None else None
+    if not console_id_str:
+        raise ValueError("Console object created, but .cid attribute is empty or None.")
+    logger.info(f"MSF console created (ID: {console_id_str})")
+
+    # Wait for the console's first prompt (clears the banner and ensures readiness)
+    # instead of a fixed sleep; a fresh console is usually ready within a few ms.
+    deadline = asyncio.get_event_loop().time() + CONSOLE_READY_TIMEOUT
+    while True:
+        initial_read = await asyncio.to_thread(lambda: console_object.read())
+        prompt = initial_read.get('prompt', '') if isinstance(initial_read, dict) else ''
+        logger.debug(f"Initial console read (clearing buffer): {initial_read}")
+        if prompt or asyncio.get_event_loop().time() >= deadline:
+            break
+        await asyncio.sleep(0.05)
+    return console_object
+
+async def _destroy_msf_console(console_id: str) -> None:
+    """Destroy an MSF console by id. Best effort: logs and swallows errors."""
+    if not (_msf_client_instance and console_id):
+        return
+    try:
+        logger.info(f"Attempting to destroy Metasploit console (ID: {console_id})...")
+        destroy_result = await asyncio.to_thread(lambda: _msf_client_instance.consoles.destroy(console_id))
+        logger.debug(f"Console destroy result: {destroy_result}")
+    except Exception as e:
+        # Log error but don't raise exception during cleanup
+        logger.error(f"Error destroying MSF console {console_id}: {e}")
+
 @contextlib.asynccontextmanager
 async def get_msf_console() -> MsfConsole:
     """
     Async context manager for creating and reliably destroying an MSF console.
     """
     client = get_msf_client() # Raises ConnectionError if not initialized
-    console_object: Optional[MsfConsole] = None
-    console_id_str: Optional[str] = None
     try:
-        logger.debug("Creating temporary MSF console...")
-        # Create console object directly
-        console_object = await asyncio.to_thread(lambda: client.consoles.console())
-
-        # Get ID using .cid attribute
-        # Duck-typed check (same contract run_command_safely relies on): any object exposing
-        # cid/read/write is a usable console, regardless of the concrete class.
-        if _is_usable_console(console_object):
-            console_id_val = getattr(console_object, 'cid')
-            console_id_str = str(console_id_val) if console_id_val is not None else None
-            if not console_id_str:
-                raise ValueError("Console object created, but .cid attribute is empty or None.")
-            logger.info(f"MSF console created (ID: {console_id_str})")
-
-            # Wait for the console's first prompt (clears the banner and ensures readiness)
-            # instead of a fixed sleep; a fresh console is usually ready within a few ms.
-            deadline = asyncio.get_event_loop().time() + CONSOLE_READY_TIMEOUT
-            while True:
-                initial_read = await asyncio.to_thread(lambda: console_object.read())
-                prompt = initial_read.get('prompt', '') if isinstance(initial_read, dict) else ''
-                logger.debug(f"Initial console read (clearing buffer): {initial_read}")
-                if prompt or asyncio.get_event_loop().time() >= deadline:
-                    break
-                await asyncio.sleep(0.05)
-            yield console_object # Yield the ready console object
-        else:
-            # This case should ideally not happen if .console() works as expected
-            logger.error(f"client.consoles.console() did not return a usable console object with .cid. Got type: {type(console_object)}")
-            raise MsfRpcError(f"Unexpected result from console creation: {console_object}")
-
+        console_object = await _create_msf_console(client)
     except MsfRpcError as e:
         logger.error(f"MsfRpcError during console operation: {e}")
         raise MsfRpcError(f"Error creating/accessing MSF console: {e}") from e
     except Exception as e:
         logger.exception("Unexpected error during console creation/setup")
         raise RuntimeError(f"Unexpected error during console operation: {e}") from e
+    try:
+        yield console_object # Yield the ready console object
     finally:
         # Destruction Logic
-        if console_id_str and _msf_client_instance: # Check client still exists
-            try:
-                logger.info(f"Attempting to destroy Metasploit console (ID: {console_id_str})...")
-                # Use lambda to avoid potential issues with capture
-                destroy_result = await asyncio.to_thread(
-                    lambda cid=console_id_str: _msf_client_instance.consoles.destroy(cid)
-                )
-                logger.debug(f"Console destroy result: {destroy_result}")
-            except Exception as e:
-                # Log error but don't raise exception during cleanup
-                logger.error(f"Error destroying MSF console {console_id_str}: {e}")
-        elif console_object and not console_id_str:
-             logger.warning("Console object created but no valid ID obtained, cannot explicitly destroy.")
-        # else: logger.debug("No console ID obtained, skipping destruction.")
+        await _destroy_msf_console(str(console_object.cid))
 
 async def run_command_safely(console: MsfConsole, cmd: str, execution_timeout: Optional[int] = None) -> str:
     """
@@ -307,7 +309,7 @@ async def run_command_safely(console: MsfConsole, cmd: str, execution_timeout: O
             try:
                 chunk_result = await asyncio.to_thread(lambda: console.read())
                 # console.read() returns {'data': '...', 'prompt': '...', 'busy': bool}
-                chunk_data = chunk_result.get('data', '').encode('utf-8', errors='replace') # Ensure bytes
+                chunk_data = (chunk_result.get('data') or '').encode('utf-8', errors='replace') # Ensure bytes (None-safe)
                 busy = bool(chunk_result.get('busy', False))
 
                 # Handle the prompt - ensure it's bytes for pattern matching
@@ -657,6 +659,71 @@ async def _execute_module_rpc(
         logger.exception(f"Unexpected error executing module {full_module_path} via RPC")
         return {"status": "error", "message": f"Unexpected server error running {full_module_path}: {e}"}
 
+def _resolve_module_path(module_type: str, module_name: str) -> str:
+    """Return the full path needed for 'use'.
+
+    Accepts a full path ('auxiliary/scanner/http/http_version'), a path relative to the type
+    ('scanner/http/http_version'), or a base name; the type prefix is added when missing.
+    """
+    if '/' not in module_name:
+         return f"{module_type}/{module_name}"
+    if module_name.startswith(module_type + '/'):
+         return module_name
+    if not any(module_name.startswith(pfx + '/') for pfx in ['exploit', 'payload', 'post', 'auxiliary', 'encoder', 'nop']):
+         # e.g. got 'windows/x', type 'exploit' -> 'exploit/windows/x'
+         return f"{module_type}/{module_name}"
+    # Already has a type prefix, use it as is
+    return module_name
+
+def _format_option_value(value: Any) -> str:
+    """Format a module option value for the MSF console's 'set' command."""
+    if isinstance(value, bool):
+        return str(value).lower() # MSF console expects lowercase bools
+    val_str = str(value)
+    if isinstance(value, str) and any(c in val_str for c in [' ', '"', "'", '\\']):
+        return shlex.quote(val_str)
+    return val_str
+
+def _normalize_payload_spec(payload_spec: Optional[Union[str, Dict[str, Any]]]) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Return (payload_name, payload_options) from a payload given as a string or as
+    {'name': ..., 'options': {...}}. (None, {}) when no usable payload is given."""
+    if isinstance(payload_spec, str):
+        return payload_spec, {}
+    if isinstance(payload_spec, dict) and 'name' in payload_spec:
+        return payload_spec['name'], payload_spec.get('options', {}) or {}
+    return None, {}
+
+def _build_setup_commands(full_module_path: str, module_options: Dict[str, Any],
+                          payload_spec: Optional[Union[str, Dict[str, Any]]] = None) -> List[str]:
+    """'use' the module, then one 'set' per module option (plus payload and payload options, if any)."""
+    setup_commands = [f"use {full_module_path}"]
+    for key, value in module_options.items():
+        setup_commands.append(f"set {key} {_format_option_value(value)}")
+
+    payload_name, payload_options = _normalize_payload_spec(payload_spec)
+    if payload_name:
+        # 'set PAYLOAD' needs the base name (without the 'payload/' type prefix)
+        if payload_name.startswith('payload/'):
+            payload_base_name = payload_name[len('payload/'):]
+        else:
+            payload_base_name = payload_name # Assume relative or bare name
+        setup_commands.append(f"set PAYLOAD {payload_base_name}")
+        for key, value in payload_options.items():
+            setup_commands.append(f"set {key} {_format_option_value(value)}")
+    return setup_commands
+
+async def _run_setup_commands(console: MsfConsole, setup_commands: List[str], full_module_path: str) -> Optional[Dict[str, Any]]:
+    """Run the 'use'/'set' commands on the console. Returns an error dict if one fails, else None."""
+    for cmd in setup_commands:
+        setup_output = await run_command_safely(console, cmd, execution_timeout=DEFAULT_CONSOLE_READ_TIMEOUT)
+        # Basic error check in setup output
+        if any(err in setup_output for err in ["[-] Error setting", "Invalid option", "Unknown module", "Failed to load"]):
+            error_msg = f"Error during setup command '{cmd}': {setup_output}"
+            logger.error(error_msg)
+            return {"status": "error", "message": error_msg, "module": full_module_path}
+        await asyncio.sleep(0.1) # Small delay between setup commands
+    return None
+
 async def _execute_module_console(
     module_type: str,
     module_name: str, # Can be full path or base name
@@ -666,77 +733,16 @@ async def _execute_module_console(
     timeout: int = LONG_CONSOLE_READ_TIMEOUT
 ) -> Dict[str, Any]:
     """Helper to execute a module synchronously via console."""
-    # Determine full path needed for 'use' command
-    if '/' not in module_name:
-         full_module_path = f"{module_type}/{module_name}"
-    else:
-         # Assume full path or relative path was given; ensure type prefix
-         if not module_name.startswith(module_type + '/'):
-             # e.g., got 'windows/x', type 'exploit' -> 'exploit/windows/x'
-             # e.g., got 'exploit/windows/x', type 'exploit' -> 'exploit/windows/x' (no change)
-             if not any(module_name.startswith(pfx + '/') for pfx in ['exploit', 'payload', 'post', 'auxiliary', 'encoder', 'nop']):
-                  full_module_path = f"{module_type}/{module_name}"
-             else: # Already has a type prefix, use it as is
-                   full_module_path = module_name
-         else: # Starts with correct type prefix
-             full_module_path = module_name
-
+    full_module_path = _resolve_module_path(module_type, module_name)
     logger.info(f"Executing {full_module_path} synchronously via console (command: {command})...")
-
-    payload_name_for_log = None
-    payload_options_for_log = None
+    payload_name_for_log, payload_options_for_log = _normalize_payload_spec(payload_spec)
 
     async with get_msf_console() as console:
         try:
-            setup_commands = [f"use {full_module_path}"]
-
-            # Add module options
-            for key, value in module_options.items():
-                val_str = str(value)
-                if isinstance(value, str) and any(c in val_str for c in [' ', '"', "'", '\\']):
-                    val_str = shlex.quote(val_str)
-                elif isinstance(value, bool):
-                    val_str = str(value).lower() # MSF console expects lowercase bools
-                setup_commands.append(f"set {key} {val_str}")
-
-            # Add payload and payload options (if applicable)
-            if payload_spec:
-                payload_name = None
-                payload_options = {}
-                if isinstance(payload_spec, str):
-                    payload_name = payload_spec
-                elif isinstance(payload_spec, dict) and 'name' in payload_spec:
-                    payload_name = payload_spec['name']
-                    payload_options = payload_spec.get('options', {})
-
-                if payload_name:
-                    payload_name_for_log = payload_name
-                    payload_options_for_log = payload_options
-                    # Need base name for 'set PAYLOAD'
-                    if '/' in payload_name:
-                        parts = payload_name.split('/')
-                        if parts[0] == 'payload': payload_base_name = '/'.join(parts[1:])
-                        else: payload_base_name = payload_name # Assume relative
-                    else: payload_base_name = payload_name # Assume just name
-
-                    setup_commands.append(f"set PAYLOAD {payload_base_name}")
-                    for key, value in payload_options.items():
-                        val_str = str(value)
-                        if isinstance(value, str) and any(c in val_str for c in [' ', '"', "'", '\\']):
-                            val_str = shlex.quote(val_str)
-                        elif isinstance(value, bool):
-                            val_str = str(value).lower()
-                        setup_commands.append(f"set {key} {val_str}")
-
-            # Execute setup commands
-            for cmd in setup_commands:
-                setup_output = await run_command_safely(console, cmd, execution_timeout=DEFAULT_CONSOLE_READ_TIMEOUT)
-                # Basic error check in setup output
-                if any(err in setup_output for err in ["[-] Error setting", "Invalid option", "Unknown module", "Failed to load"]):
-                    error_msg = f"Error during setup command '{cmd}': {setup_output}"
-                    logger.error(error_msg)
-                    return {"status": "error", "message": error_msg, "module": full_module_path}
-                await asyncio.sleep(0.1) # Small delay between setup commands
+            setup_commands = _build_setup_commands(full_module_path, module_options, payload_spec)
+            setup_error = await _run_setup_commands(console, setup_commands, full_module_path)
+            if setup_error:
+                return setup_error
 
             # Execute the final command (exploit, run, check)
             logger.info(f"Running final console command: {command}")
@@ -770,7 +776,6 @@ async def _execute_module_console(
                  status = "error" if status != "warning" else status # Don't override warning if session might have opened
                  message = f"{module_type.capitalize()} module {full_module_path} execution via console appears to have failed. Check output."
                  logger.error(f"Failure detected in console output for {full_module_path}.")
-
 
             return {
                  "status": status,
@@ -1680,8 +1685,11 @@ async def stop_job(job_id: int) -> Dict[str, Any]:
         if job_id_str not in jobs_before:
             logger.error(f"Job {job_id} not found, cannot stop.")
             return {"status": "error", "message": f"Job {job_id} not found."}
-        if isinstance(jobs_before.get(job_id_str), dict):
-             job_name = jobs_before[job_id_str].get('name', 'Unknown Job')
+        job_info = jobs_before.get(job_id_str)
+        if isinstance(job_info, dict):
+             job_name = job_info.get('name', 'Unknown Job')
+        elif isinstance(job_info, str) and job_info:
+             job_name = job_info # Metasploit 6 / pymetasploit3 list jobs as id -> description
 
         # Attempt to stop the job
         logger.debug(f"Calling jobs.stop({job_id_str})")
