@@ -111,23 +111,31 @@ class TestExploitListingTools:
 
     @pytest.mark.asyncio
     async def test_list_exploits_timeout(self, mock_client):
-        """Test listing exploits with timeout."""
-        import asyncio
-        
-        def slow_exploits():
-            # Simulate a slow response that would timeout
-            import time
-            time.sleep(35)  # Longer than RPC_CALL_TIMEOUT (30s)
-            return ['exploit1', 'exploit2']
-        
-        mock_client.modules.exploits = slow_exploits
-        
-        result = await list_exploits()
-        
+        """A module-list property that never answers must yield a timeout error, not a hang.
+
+        (Upstream's version assigned a *function* to modules.exploits, but that is a property in
+        pymetasploit3, so it was never called; and it slept 35s for real, blocking a worker thread.)
+        """
+        import threading
+        release = threading.Event()
+
+        class _StuckModules:
+            @property
+            def exploits(self):
+                release.wait(5)  # blocks the worker thread until released by the test
+                return ['exploit1']
+
+        mock_client.modules = _StuckModules()
+
+        try:
+            with patch('MetasploitMCP.RPC_CALL_TIMEOUT', 0.2):
+                result = await list_exploits()
+        finally:
+            release.set()
+
         assert isinstance(result, list)
         assert len(result) == 1
-        assert "Timeout" in result[0]
-        assert "30" in result[0]  # Should mention the timeout duration
+        assert result[0].startswith('Error: Timeout (0.2s)')
 
     @pytest.mark.asyncio
     async def test_list_payloads_no_filter(self, mock_client):
@@ -174,10 +182,14 @@ class TestExploitListingTools:
         assert 'x86' in result[0]
 
 
-class _RaisesOnLen:
-    """Stand-in for a modules.<type> property whose RPC call fails when consumed."""
+class _RaisesOnIter:
+    """Stand-in for a modules.<type> property whose RPC call fails when consumed
+    (raises whether the product takes its length or iterates it)."""
 
     def __len__(self):
+        raise MockMsfRpcError("RPC down")
+
+    def __iter__(self):
         raise MockMsfRpcError("RPC down")
 
 
@@ -239,7 +251,7 @@ class TestModuleListingTools:
 
     @pytest.mark.asyncio
     async def test_list_auxiliary_modules_rpc_error(self, mock_client):
-        mock_client.modules.auxiliary = _RaisesOnLen()
+        mock_client.modules.auxiliary = _RaisesOnIter()
 
         result = await list_auxiliary_modules('scanner')
 
