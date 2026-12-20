@@ -10,6 +10,9 @@ Community-maintained fork of [gh05tcrew/metasploitmcp](https://github.com/gh05tc
 - **Fast, reliable module execution.** Upstream's console prompt detection never matched Metasploit 6.x prompts, so *every* console command fell back to a 10s inactivity timeout (~50s per module; modules with 4+ options exceeded typical 60s MCP client timeouts). Completion is now detected via the console `busy` flag and the modern prompt format: ~1.5s per module.
 - **Pinned `mcp<2`.** `mcp` 2.x renamed `FastMCP` to `MCPServer`, which broke startup on fresh installs.
 - **Install into a virtualenv** (see below) instead of system pip, which avoids `externally-managed-environment` errors on recent distros.
+- **Streamable HTTP endpoint (`/mcp`)** (upstream issue #9). Modern clients, including pi, which rejects SSE-only servers, can now connect over HTTP. Stateless, with DNS-rebinding protection on loopback binds.
+- **New `list_auxiliary_modules` / `list_post_modules` tools** so auxiliary and post modules can be discovered instead of guessed, and a TTL cache for module lists (`MSF_MODULE_CACHE_TTL`, 0 disables).
+- **Green, order-independent test suite.** Upstream shipped 22 failing tests, a `pytest.ini` that pytest silently ignored, and test fakes that did not match pymetasploit3's API.
 
 https://github.com/user-attachments/assets/39b19fb5-8397-4ccd-b896-d1797ec185e1
 
@@ -84,15 +87,16 @@ msfrpcd -P yourpassword -S -a 127.0.0.1 -p 55553
 
 ### Transport Options
 
-The server supports two transport methods:
+The server supports three transports, two of which are served by the same HTTP process:
 
-- **HTTP/SSE (Server-Sent Events)**: Default mode for interoperability with most MCP clients
-- **STDIO (Standard Input/Output)**: Used with Claude Desktop and similar direct pipe connections
+- **Streamable HTTP (`/mcp`)**: the current MCP HTTP transport; recommended for HTTP clients (many modern clients no longer accept SSE). Added in this fork.
+- **HTTP/SSE (`/sse`)**: the legacy HTTP transport (upstream default), kept for older clients.
+- **STDIO (Standard Input/Output)**: Used with Claude Desktop and similar direct pipe connections; no port needed.
 
 You can explicitly select the transport mode using the `--transport` flag:
 
 ```bash
-# Run with HTTP/SSE transport (default)
+# Run the HTTP server (serves both /mcp and /sse; default)
 python MetasploitMCP.py --transport http
 
 # Run with STDIO transport
@@ -103,6 +107,10 @@ Additional options for HTTP mode:
 ```bash
 python MetasploitMCP.py --transport http --host 0.0.0.0 --port 8085
 ```
+
+When bound to loopback (`--host 127.0.0.1`, the default) `/mcp` accepts only loopback `Host` headers
+(DNS-rebinding protection). Binding to another interface disables that check so LAN clients work; set
+`MCP_ALLOWED_HOSTS` to control it explicitly (comma-separated, `:*` matches any port, `*` allows any host).
 
 ### Claude Desktop Integration
 
@@ -139,7 +147,8 @@ For other MCP clients that use HTTP/SSE:
    ```
 
 2. Configure your MCP client to connect to:
-   - SSE endpoint: `http://your-server-ip:8085/sse`
+   - Streamable HTTP endpoint (preferred): `http://your-server-ip:8085/mcp`
+   - Legacy SSE endpoint: `http://your-server-ip:8085/sse`
 
 ## Security Considerations
 

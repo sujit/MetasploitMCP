@@ -19,6 +19,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from mcp.server.fastmcp import FastMCP
 from mcp.server.sse import SseServerTransport
+from mcp.server.transport_security import TransportSecuritySettings
 from pymetasploit3.msfrpc import MsfConsole, MsfRpcClient, MsfRpcError
 from starlette.applications import Starlette
 from starlette.routing import Mount, Route, Router
@@ -1767,10 +1768,51 @@ async def terminate_session(session_id: int) -> Dict[str, Any]:
 
 # --- FastAPI Application Setup ---
 
+def _transport_security_settings():
+    """Transport security for the Streamable HTTP endpoint, from MCP_ALLOWED_HOSTS.
+
+    Unset or '*' disables DNS-rebinding protection (any Host header accepted, which is also
+    what the SSE transport does). Otherwise a comma-separated allow-list of Host values, where
+    a trailing ':*' matches any port, e.g. '127.0.0.1:*,localhost:*,[::1]:*'.
+    """
+    raw = os.getenv('MCP_ALLOWED_HOSTS', '').strip()
+    if not raw or raw == '*':
+        return None
+    allowed = [h.strip() for h in raw.split(',') if h.strip()]
+    return TransportSecuritySettings(allowed_hosts=allowed, allowed_origins=list(allowed))
+
+_streamable_manager: Optional[Any] = None
+
+def _get_streamable_manager():
+    """Create (once) the Streamable HTTP session manager wrapping the MCP server.
+
+    Stateless mode: every request is a self-contained MCP exchange, which suits a tool
+    server driven by short request/response calls and needs no server-side session
+    bookkeeping. Imported lazily so stdio-only use does not depend on it.
+    """
+    global _streamable_manager
+    if _streamable_manager is None:
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        _streamable_manager = StreamableHTTPSessionManager(
+            app=mcp._mcp_server,
+            security_settings=_transport_security_settings(),
+            json_response=False,
+            stateless=True,
+        )
+    return _streamable_manager
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    """Keep the Streamable HTTP session manager running for the app's lifetime."""
+    async with _get_streamable_manager().run():
+        logger.info("Streamable HTTP transport ready at /mcp")
+        yield
+
 app = FastAPI(
     title="Metasploit MCP Server (Streamlined)",
     description="Provides core Metasploit functionality via the Model Context Protocol.",
-    version="1.6.0", # Incremented version
+    version="1.7.0", # Incremented version
+    lifespan=_lifespan,
 )
 
 # Setup MCP transport (SSE for HTTP mode)
@@ -1795,10 +1837,16 @@ class MessagesEndpoint:
         logger.info(f"Received POST message from {client_host}:{client_port}")
         await sse.handle_post_message(scope, receive, send)
 
+class StreamableHttpEndpoint:
+    """Raw ASGI endpoint: delegates each request to the Streamable HTTP session manager."""
+    async def __call__(self, scope, receive, send):
+        await _get_streamable_manager().handle_request(scope, receive, send)
+
 # Create routes using the ASGIApp-compliant classes
 mcp_router = Router([
     Route("/sse", endpoint=SseEndpoint(), methods=["GET"]),
     Route("/messages/", endpoint=MessagesEndpoint(), methods=["POST"]),
+    Route("/mcp", endpoint=StreamableHttpEndpoint(), methods=["GET", "POST", "DELETE"]),
 ])
 
 # Mount the MCP router to the main app
@@ -1893,10 +1941,17 @@ if __name__ == "__main__":
             selected_port = find_available_port(start_port, host=check_host)
 
         logger.info(f"Starting Uvicorn HTTP server on http://{args.host}:{selected_port}")
-        logger.info(f"MCP SSE Endpoint: /sse")
+        logger.info(f"MCP Streamable HTTP endpoint: /mcp (recommended for modern clients)")
+        logger.info(f"MCP SSE Endpoint: /sse (legacy transport)")
         logger.info(f"API Docs available at http://{args.host}:{selected_port}/docs")
         logger.info(f"Payload Save Directory: {PAYLOAD_SAVE_DIR}")
         logger.info(f"Auto-reload: {'Enabled' if args.reload else 'Disabled'}")
+
+        # Secure default for /mcp: when bound to loopback, accept only loopback Host headers.
+        # Binding to other interfaces (e.g. --host 0.0.0.0) keeps the permissive default so LAN
+        # clients work; set MCP_ALLOWED_HOSTS explicitly (comma-separated, ':*' for any port) to restrict.
+        if 'MCP_ALLOWED_HOSTS' not in os.environ and args.host in ('127.0.0.1', 'localhost', '::1'):
+            os.environ['MCP_ALLOWED_HOSTS'] = '127.0.0.1:*,localhost:*,[::1]:*'
 
         uvicorn.run(
             "__main__:app",
