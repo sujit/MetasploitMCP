@@ -14,62 +14,9 @@ from typing import Dict, Any
 # Add the parent directory to the path to import MetasploitMCP
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-# Mock the dependencies that aren't available in test environment
-sys.modules['uvicorn'] = Mock()
-sys.modules['fastapi'] = Mock()
-sys.modules['starlette.applications'] = Mock()
-sys.modules['starlette.routing'] = Mock()
+# External dependencies are replaced by fakes from tests/fakes.py (installed by conftest.py)
+from tests.fakes import MockMsfRpcClient, MockMsfConsole, MockMsfRpcError
 
-# Create a special mock for FastMCP that preserves the tool decorator behavior
-class MockFastMCP:
-    def __init__(self, *args, **kwargs):
-        pass
-    
-    def tool(self):
-        # Return a decorator that just returns the original function
-        def decorator(func):
-            return func
-        return decorator
-
-# Mock the MCP modules with our custom FastMCP
-mcp_server_fastmcp = Mock()
-mcp_server_fastmcp.FastMCP = MockFastMCP
-sys.modules['mcp.server.fastmcp'] = mcp_server_fastmcp
-sys.modules['mcp.server.sse'] = Mock()
-sys.modules['mcp.server.session'] = Mock()
-
-# Mock pymetasploit3 module
-sys.modules['pymetasploit3.msfrpc'] = Mock()
-
-# Create comprehensive mock classes
-class MockMsfRpcClient:
-    def __init__(self):
-        self.modules = Mock()
-        self.core = Mock()
-        self.sessions = Mock()
-        self.jobs = Mock()
-        self.consoles = Mock()
-        
-        # Setup default behaviors
-        self.core.version = {'version': '6.3.0'}
-        # These are properties that return lists
-        self.modules.exploits = ['windows/smb/ms17_010_eternalblue', 'unix/ftp/vsftpd_234_backdoor']
-        self.modules.payloads = ['windows/meterpreter/reverse_tcp', 'linux/x86/shell/reverse_tcp']
-        # These are methods that return dicts
-        self.sessions.list = Mock(return_value={})
-        self.jobs.list = Mock(return_value={})
-
-class MockMsfConsole:
-    def __init__(self, cid='test-console-id'):
-        self.cid = cid
-        self._command_history = []
-        
-    def read(self):
-        return {'data': 'msf6 > ', 'prompt': '\x01\x02msf6\x01\x02 \x01\x02> \x01\x02', 'busy': False}
-        
-    def write(self, command):
-        self._command_history.append(command.strip())
-        return True
 
 class MockMsfModule:
     def __init__(self, fullname):
@@ -91,14 +38,6 @@ class MockMsfModule:
         
     def payload_generate(self):
         return b"test_payload_bytes"
-
-class MockMsfRpcError(Exception):
-    pass
-
-# Apply mocks
-sys.modules['pymetasploit3.msfrpc'].MsfRpcClient = MockMsfRpcClient
-sys.modules['pymetasploit3.msfrpc'].MsfConsole = MockMsfConsole  
-sys.modules['pymetasploit3.msfrpc'].MsfRpcError = MockMsfRpcError
 
 # Import the module and then get the actual functions
 import MetasploitMCP
@@ -456,7 +395,7 @@ class TestSessionManagement:
     async def test_send_session_command_nonexistent(self, mock_session_environment):
         """Test sending command to non-existent session."""
         client, session = mock_session_environment
-        client.sessions.list.return_value = {}  # No sessions
+        client.sessions.list = {}  # No sessions (``.list`` is a property in pymetasploit3)
         
         result = await send_session_command(999, "whoami")
         
@@ -468,11 +407,11 @@ class TestSessionManagement:
         """Test session termination."""
         client, session = mock_session_environment
         
-        # Mock session disappearing after termination
-        client.sessions.list.side_effect = [
+        # Mock session disappearing after termination (each read of the property calls the Mock)
+        client.sessions.list = Mock(side_effect=[
             {"1": {"type": "meterpreter"}},  # Before termination
             {}  # After termination
-        ]
+        ])
         
         result = await terminate_session(1)
         
@@ -554,11 +493,11 @@ class TestListenerManagement:
         """Test stopping a job."""
         client, mock_rpc = mock_job_environment
         
-        # Mock job exists before stop, gone after stop
-        client.jobs.list.side_effect = [
+        # Mock job exists before stop, gone after stop (each read of the property calls the Mock)
+        client.jobs.list = Mock(side_effect=[
             {"1234": {"name": "Handler Job"}},  # Before stop
-            {}  # After stop  
-        ]
+            {},  # After stop
+        ])
         client.jobs.stop.return_value = "stopped"
         
         result = await stop_job(1234)

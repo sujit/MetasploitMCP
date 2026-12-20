@@ -9,25 +9,17 @@ import os
 from unittest.mock import Mock, patch
 
 # Add the project root to Python path
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from tests import fakes  # noqa: E402  (needs the project root on sys.path)
 
 def pytest_configure(config):
-    """Configure pytest with custom settings."""
-    # Mock external dependencies that might not be available
-    mock_modules = [
-        'uvicorn',
-        'fastapi', 
-        'mcp.server.fastmcp',
-        'mcp.server.sse',
-        'pymetasploit3.msfrpc',
-        'starlette.applications',
-        'starlette.routing',
-        'mcp.server.session'
-    ]
-    
-    for module in mock_modules:
-        if module not in sys.modules:
-            sys.modules[module] = Mock()
+    """Install stand-ins for MetasploitMCP's external dependencies.
+
+    Runs before any test module is collected, so MetasploitMCP is imported exactly once,
+    against exactly one set of fakes, no matter which test module imports it first.
+    """
+    fakes.install()
 
 def pytest_collection_modifyitems(config, items):
     """Modify test collection to add markers automatically."""

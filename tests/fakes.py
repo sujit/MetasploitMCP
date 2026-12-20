@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""
+Shared test doubles for MetasploitMCP's external dependencies.
+
+``conftest.py`` installs these into ``sys.modules`` from ``pytest_configure``,
+which runs *before* any test module is collected. That guarantees
+``MetasploitMCP`` is imported exactly once, against exactly one set of fakes,
+no matter which test module happens to be imported first. Test modules must
+import them from here instead of defining their own copies: with per-module
+copies, the product captured whichever class the alphabetically-first module
+installed, and every other module's fakes then failed ``isinstance`` /
+``pytest.raises`` checks.
+"""
+
+from unittest.mock import Mock
+
+
+class PassthroughFastMCP:
+    """Stand-in for ``mcp.server.fastmcp.FastMCP``.
+
+    Registers nothing: every decorator returns the original function, so tests can
+    call the tool functions directly. (A plain ``Mock()`` here makes ``@mcp.tool()``
+    turn every tool into a ``Mock``, which cannot be awaited.)
+    """
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    @staticmethod
+    def _passthrough(*args, **kwargs):
+        def decorator(func):
+            return func
+        return decorator
+
+    tool = resource = prompt = _passthrough
+
+
+class MockMsfRpcError(Exception):
+    """Stand-in for ``pymetasploit3.msfrpc.MsfRpcError`` (must be a real exception class)."""
+
+
+class MockMsfConsole:
+    """Stand-in for ``pymetasploit3.msfrpc.MsfConsole`` (duck-typed: cid/read/write)."""
+
+    def __init__(self, cid='test-console-id'):
+        self.cid = cid
+        self._command_history = []
+        self.next_read = {'data': '', 'prompt': 'msf6 > ', 'busy': False}
+
+    def read(self):
+        return dict(self.next_read)
+
+    def write(self, command):
+        self._command_history.append(command.strip())
+        return True
+
+
+class _ManagerWithListProperty(Mock):
+    """Base for the ``client.sessions`` / ``client.jobs`` fakes.
+
+    In pymetasploit3 ``JobManager.list`` and ``SessionManager.list`` are **properties**
+    (unlike, say, ``sessions.session()``, which is a method), and MetasploitMCP reads them
+    as such: ``client.sessions.list`` with no call. Assigning a callable here makes every
+    read call it, so tests can keep using ``Mock(return_value=...)`` / ``side_effect``;
+    assigning a dict is returned as-is. Everything else stays auto-mocked.
+    """
+
+    @property
+    def list(self):
+        value = self.__dict__.get('_list_value', {})
+        return value() if callable(value) else value
+
+    @list.setter
+    def list(self, value):
+        self.__dict__['_list_value'] = value
+
+
+class MockSessionManager(_ManagerWithListProperty):
+    """Stand-in for ``pymetasploit3.msfrpc.SessionManager``."""
+
+
+class MockJobManager(_ManagerWithListProperty):
+    """Stand-in for ``pymetasploit3.msfrpc.JobManager``."""
+
+
+class MockMsfRpcClient:
+    """Stand-in for ``pymetasploit3.msfrpc.MsfRpcClient``."""
+
+    def __init__(self):
+        self.modules = Mock()
+        self.core = Mock()
+        self.sessions = MockSessionManager()
+        self.jobs = MockJobManager()
+        self.consoles = Mock()
+
+        self.core.version = {'version': '6.3.0'}
+        # Properties that return lists (tests override these per case)
+        self.modules.exploits = ['windows/smb/ms17_010_eternalblue', 'unix/ftp/vsftpd_234_backdoor']
+        self.modules.payloads = ['windows/meterpreter/reverse_tcp', 'linux/x86/shell/reverse_tcp']
+
+
+def install():
+    """Replace MetasploitMCP's external dependencies in ``sys.modules`` with fakes."""
+    import sys
+
+    sys.modules['mcp.server.fastmcp'] = Mock(FastMCP=PassthroughFastMCP)
+    sys.modules['pymetasploit3.msfrpc'] = Mock(
+        MsfRpcClient=MockMsfRpcClient,
+        MsfConsole=MockMsfConsole,
+        MsfRpcError=MockMsfRpcError,
+    )
+    for module in (
+        'uvicorn',
+        'fastapi',
+        'mcp.server.sse',
+        'mcp.server.session',
+        'starlette.applications',
+        'starlette.routing',
+    ):
+        sys.modules[module] = Mock()

@@ -13,44 +13,10 @@ from typing import Dict, Any
 # Add the parent directory to the path to import MetasploitMCP
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-# Mock the dependencies that aren't available in test environment
-sys.modules['uvicorn'] = Mock()
-sys.modules['fastapi'] = Mock()
-sys.modules['mcp.server.fastmcp'] = Mock()
-sys.modules['mcp.server.sse'] = Mock()
-sys.modules['pymetasploit3.msfrpc'] = Mock()
-sys.modules['starlette.applications'] = Mock()
-sys.modules['starlette.routing'] = Mock()
-sys.modules['mcp.server.session'] = Mock()
+# External dependencies are replaced by fakes from tests/fakes.py (installed by conftest.py)
+from tests.fakes import MockMsfConsole, MockMsfRpcError
 
-# Create mock classes for MSF objects
-class MockMsfRpcClient:
-    def __init__(self):
-        self.modules = Mock()
-        self.core = Mock()
-        self.sessions = Mock()
-        self.jobs = Mock()
-        self.consoles = Mock()
-
-class MockMsfConsole:
-    def __init__(self, cid='test-console-id'):
-        self.cid = cid
-        
-    def read(self):
-        return {'data': 'test output', 'prompt': 'msf6 > ', 'busy': False}
-        
-    def write(self, command):
-        return True
-
-class MockMsfRpcError(Exception):
-    pass
-
-# Patch the MSF modules
-sys.modules['pymetasploit3.msfrpc'].MsfRpcClient = MockMsfRpcClient
-sys.modules['pymetasploit3.msfrpc'].MsfConsole = MockMsfConsole  
-sys.modules['pymetasploit3.msfrpc'].MsfRpcError = MockMsfRpcError
-
-# Import after mocking
+# Import the functions under test
 from MetasploitMCP import (
     _get_module_object, _set_module_options, initialize_msf_client, 
     get_msf_client, get_msf_console, run_command_safely,
