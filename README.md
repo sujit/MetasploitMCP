@@ -32,8 +32,8 @@ Curious what was actually broken? The honest technical version is at the very en
 ## What you need
 
 - **Metasploit Framework** installed (Kali and Parrot already have it)
-- **Python 3.10 or newer**
-- An **MCP client**, meaning the AI assistant you will talk to: Claude Desktop, pi, Cursor, or similar
+- [**uv**](https://docs.astral.sh/uv/), which installs the right Python (3.10 or newer) for you
+- An **MCP client**, meaning the AI assistant you will talk to: pi, Claude Desktop, Cursor, or similar
 
 You do **not** need to set up Metasploit's database.
 
@@ -80,19 +80,22 @@ systemctl --user enable --now msfrpcd
 
 ### Step 2 — Install the server
 
+You need [uv](https://docs.astral.sh/uv/). It manages the whole Python side, so there is no venv to create or activate:
+
 ```bash
 git clone https://github.com/sujit/MetasploitMCP.git
 cd MetasploitMCP
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+uv run --with-requirements requirements.txt MetasploitMCP.py --help
 ```
 
-On Windows the Python path is `.venv\Scripts\python.exe` instead of `.venv/bin/python`.
+The last line builds the environment on its first run (about 2 seconds) and prints the server's options,
+which proves the install worked. Nothing lands in the folder; uv keeps the environment in its cache.
 
-Prefer `uv`? This does the same thing, faster:
+No `uv`, only plain Python? This works too:
 
 ```bash
-uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+# then use .venv/bin/python wherever the steps below say "uv run --with-requirements requirements.txt"
 ```
 
 ### Step 3 — Connect your AI client
@@ -113,9 +116,8 @@ and the real folder path from Step 2:
 {
   "mcpServers": {
     "metasploit": {
-      "command": "/path/to/MetasploitMCP/.venv/bin/python",
-      "args": ["MetasploitMCP.py", "--transport", "stdio"],
-      "cwd": "/path/to/MetasploitMCP",
+      "command": "uv",
+      "args": ["--directory", "/path/to/MetasploitMCP", "run", "--with-requirements", "requirements.txt", "MetasploitMCP.py", "--transport", "stdio"],
       "env": { "MSF_PASSWORD": "yourpassword" }
     }
   }
@@ -132,7 +134,7 @@ One command, with your password and path:
 pi mcp add metasploit \
   --env MSF_PASSWORD=yourpassword \
   --cwd /path/to/MetasploitMCP \
-  -- /path/to/MetasploitMCP/.venv/bin/python MetasploitMCP.py --transport stdio
+  -- uv run --with-requirements requirements.txt MetasploitMCP.py --transport stdio
 ```
 
 #### Any other client (HTTP)
@@ -140,7 +142,7 @@ pi mcp add metasploit \
 Start the server, then point your client at `http://127.0.0.1:8085/mcp`:
 
 ```bash
-.venv/bin/python MetasploitMCP.py --transport http
+uv run --with-requirements requirements.txt MetasploitMCP.py --transport http
 ```
 
 For clients on other machines, add `--host 0.0.0.0` and see the note on `MCP_ALLOWED_HOSTS` under
@@ -196,10 +198,11 @@ that check is turned off. To restrict it yourself, set something like
 ## Keeping it updated
 
 ```bash
-cd MetasploitMCP && git pull && .venv/bin/pip install -r requirements.txt
+cd MetasploitMCP && git pull
 ```
 
-Then restart your AI client so it loads the new version.
+Then restart your AI client so it loads the new version. If any dependency changed, uv picks it up on the next start
+(with the plain-Python route, run `.venv/bin/pip install -r requirements.txt` as well).
 
 ## If something goes wrong
 
@@ -226,9 +229,10 @@ Found a security problem in this project? Please report it privately; see [SECUR
 ## For developers
 
 ```bash
-pip install -r requirements-test.txt
-python -m pytest --run-slow                     # all tests; no Metasploit needed
-python -m pytest --run-slow --run-network       # also the end-to-end HTTP test (needs msfrpcd + MSF_PASSWORD)
+# no venv needed either:
+uv run --with-requirements requirements.txt --with-requirements requirements-test.txt python -m pytest --run-slow
+# also the end-to-end HTTP test (needs msfrpcd + MSF_PASSWORD):
+uv run --with-requirements requirements.txt --with-requirements requirements-test.txt python -m pytest --run-slow --run-network
 ```
 
 Tests fake Metasploit, so they run anywhere in about 30 seconds. GitHub Actions runs them on Python 3.10 to 3.14
