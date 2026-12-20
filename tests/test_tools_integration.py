@@ -45,6 +45,8 @@ import MetasploitMCP
 # Get the actual functions (not mocked)
 list_exploits = MetasploitMCP.list_exploits
 list_payloads = MetasploitMCP.list_payloads
+list_auxiliary_modules = MetasploitMCP.list_auxiliary_modules
+list_post_modules = MetasploitMCP.list_post_modules
 generate_payload = MetasploitMCP.generate_payload
 run_exploit = MetasploitMCP.run_exploit
 run_post_module = MetasploitMCP.run_post_module
@@ -170,6 +172,88 @@ class TestExploitListingTools:
         assert isinstance(result, list)
         assert len(result) == 1
         assert 'x86' in result[0]
+
+
+class _RaisesOnLen:
+    """Stand-in for a modules.<type> property whose RPC call fails when consumed."""
+
+    def __len__(self):
+        raise MockMsfRpcError("RPC down")
+
+
+class TestModuleListingTools:
+    """Tests for list_auxiliary_modules / list_post_modules (shared _list_modules_by_type)."""
+
+    @pytest.fixture
+    def mock_client(self):
+        client = MockMsfRpcClient()
+        with patch('MetasploitMCP.get_msf_client', return_value=client):
+            yield client
+
+    @pytest.mark.asyncio
+    async def test_list_auxiliary_modules_no_filter_returns_first_100(self, mock_client):
+        mock_client.modules.auxiliary = [f'scanner/scanner_{i}' for i in range(150)]
+
+        result = await list_auxiliary_modules()
+
+        assert isinstance(result, list)
+        assert len(result) == 100
+        assert result[0] == 'scanner/scanner_0'
+
+    @pytest.mark.asyncio
+    async def test_list_auxiliary_modules_with_filter_is_case_insensitive_substring(self, mock_client):
+        mock_client.modules.auxiliary = [
+            'scanner/http/http_version',
+            'scanner/http/http_header',
+            'scanner/smb/smb_version',
+            'admin/http/tomcat_administration',
+        ]
+
+        result = await list_auxiliary_modules('Scanner/HTTP')
+
+        assert result == ['scanner/http/http_version', 'scanner/http/http_header']
+
+    @pytest.mark.asyncio
+    async def test_list_auxiliary_modules_filter_caps_at_200(self, mock_client):
+        mock_client.modules.auxiliary = [f'scanner/http/mod_{i:03d}' for i in range(250)]
+
+        result = await list_auxiliary_modules('scanner/http')
+
+        assert len(result) == 200
+
+    @pytest.mark.asyncio
+    async def test_list_post_modules_with_filter(self, mock_client):
+        mock_client.modules.post = [
+            'windows/gather/credentials/credential_collector',
+            'linux/gather/hashdump',
+            'multi/gather/ssh_creds',
+        ]
+
+        result = await list_post_modules('gather')
+
+        assert result == [
+            'windows/gather/credentials/credential_collector',
+            'linux/gather/hashdump',
+            'multi/gather/ssh_creds',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_auxiliary_modules_rpc_error(self, mock_client):
+        mock_client.modules.auxiliary = _RaisesOnLen()
+
+        result = await list_auxiliary_modules('scanner')
+
+        assert len(result) == 1
+        assert result[0].startswith('Error: Metasploit RPC error')
+
+    @pytest.mark.asyncio
+    async def test_list_auxiliary_modules_unexpected_error(self, mock_client):
+        mock_client.modules.auxiliary = None  # len(None) -> TypeError
+
+        result = await list_auxiliary_modules()
+
+        assert len(result) == 1
+        assert result[0].startswith('Error: Unexpected error listing auxiliary modules')
 
 
 class TestPayloadGeneration:

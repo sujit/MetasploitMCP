@@ -854,6 +854,84 @@ async def list_payloads(platform: str = "", arch: str = "") -> List[str]:
         logger.exception("Unexpected error listing payloads.")
         return [f"Error: Unexpected error listing payloads: {e}"]
 
+async def _list_modules_by_type(module_type: str, search_term: str) -> List[str]:
+    """
+    List available Metasploit modules of one type, optionally filtered by a search term.
+
+    Shared implementation behind the list_*_modules tools. Mirrors list_exploits: a search
+    term returns up to 200 case-insensitive substring matches; without one, the first 100 names.
+
+    Args:
+        module_type: Module type as exposed by pymetasploit3's ModuleManager ('auxiliary', 'post', ...).
+        search_term: Optional term to filter module names (case-insensitive).
+
+    Returns:
+        List of module names, or a single-element list starting with 'Error:' on failure.
+    """
+    client = get_msf_client()
+    logger.info(f"Listing {module_type} modules (search term: '{search_term or 'None'}')")
+    try:
+        logger.debug(f"Calling client.modules.{module_type} with {RPC_CALL_TIMEOUT}s timeout...")
+        modules = await asyncio.wait_for(
+            asyncio.to_thread(lambda: getattr(client.modules, module_type)),
+            timeout=RPC_CALL_TIMEOUT
+        )
+        logger.debug(f"Retrieved {len(modules)} total {module_type} modules from MSF.")
+        if search_term:
+            term_lower = search_term.lower()
+            filtered = [m for m in modules if term_lower in m.lower()]
+            limit = 200
+            logger.info(f"Found {len(filtered)} {module_type} modules matching '{search_term}'. Returning max {limit}.")
+            return filtered[:limit]
+        limit = 100
+        logger.info(f"No search term provided, returning first {limit} {module_type} modules.")
+        return modules[:limit]
+    except asyncio.TimeoutError:
+        error_msg = f"Timeout ({RPC_CALL_TIMEOUT}s) while listing {module_type} modules from Metasploit server. Server may be slow or unresponsive."
+        logger.error(error_msg)
+        return [f"Error: {error_msg}"]
+    except MsfRpcError as e:
+        logger.error(f"Metasploit RPC error while listing {module_type} modules: {e}")
+        return [f"Error: Metasploit RPC error: {e}"]
+    except Exception as e:
+        logger.exception(f"Unexpected error listing {module_type} modules.")
+        return [f"Error: Unexpected error listing {module_type} modules: {e}"]
+
+@mcp.tool()
+async def list_auxiliary_modules(search_term: str = "") -> List[str]:
+    """
+    List available Metasploit auxiliary modules (scanners, fuzzers, credential tools, ...),
+    optionally filtered by search term. Use this to find the exact module path before calling
+    run_auxiliary_module.
+
+    Args:
+        search_term: Optional term to filter module names (case-insensitive), e.g. 'scanner/http',
+                     'smb', 'ssh_login'. Strongly recommended: without it only the first 100 of
+                     ~1300 modules are returned.
+
+    Returns:
+        List of auxiliary module names (without the 'auxiliary/' prefix) matching the term
+        (max 200), or the first 100 if no term.
+    """
+    return await _list_modules_by_type('auxiliary', search_term)
+
+@mcp.tool()
+async def list_post_modules(search_term: str = "") -> List[str]:
+    """
+    List available Metasploit post-exploitation modules, optionally filtered by search term.
+    Use this to find the exact module path before calling run_post_module.
+
+    Args:
+        search_term: Optional term to filter module names (case-insensitive), e.g. 'gather',
+                     'windows/gather/credentials'. Recommended: without it only the first 100
+                     of ~400 modules are returned.
+
+    Returns:
+        List of post module names (without the 'post/' prefix) matching the term (max 200),
+        or the first 100 if no term.
+    """
+    return await _list_modules_by_type('post', search_term)
+
 @mcp.tool()
 async def generate_payload(
     payload_type: str,
